@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import aiohttp
+from aiohttp import web
 import discord
 from discord import app_commands, Interaction
 from discord.ext import commands, tasks
@@ -19,6 +20,9 @@ from utils.debug import debug_command
 
 LIVE_FILE = Path(__file__).resolve().parents[1] / "jengchat_status_messages.json"
 REFRESH_MINUTES = 15
+PUBLIC_REFRESH_SECONDS = 60
+PUBLIC_PATH = "/jengchat-status.json"
+PUBLIC_ORIGIN = "https://mattarm555.github.io"
 log = logging.getLogger(__name__)
 
 
@@ -39,6 +43,8 @@ class ServerStatus(commands.Cog):
         self.bot = bot
         self.live_messages: dict[int, tuple[int, int]] = {}
         self.live_lock = asyncio.Lock()
+        self.public_status: dict | None = None
+        self.public_runner: web.AppRunner | None = None
         try:
             records = json.loads(LIVE_FILE.read_text(encoding="utf-8"))
             for guild_id, (channel_id, message_id) in records.items():
@@ -50,9 +56,75 @@ class ServerStatus(commands.Cog):
 
     async def cog_load(self):
         self.refresh_live.start()
+        port = os.getenv("JENGCHAT_PUBLIC_STATUS_PORT")
+        if port:
+            try:
+                await self._start_public_server(int(port))
+            except (OSError, ValueError):
+                log.exception("Could not start the public JengChat status endpoint")
+            else:
+                self.refresh_public.start()
 
     async def cog_unload(self):
         self.refresh_live.cancel()
+        self.refresh_public.cancel()
+        if self.public_runner is not None:
+            await self.public_runner.cleanup()
+            self.public_runner = None
+
+    # Public status for the download page. Serves only PUBLIC_PATH on 127.0.0.1;
+    # something like Tailscale Funnel makes it reachable over https.
+    @staticmethod
+    def _public_payload(data: dict | None) -> dict:
+        updated = discord.utils.utcnow().isoformat()
+        if data is None or not data.get("online"):
+            return {"server": "offline", "players": [], "updated": updated}
+        players = data.get("players")
+        if isinstance(players, list):
+            clean = []
+            for name in players[:60]:
+                name = "".join(ch for ch in " ".join(str(name).split()) if ch.isprintable())[:32]
+                if name:
+                    clean.append(name)
+            players = clean
+        else:
+            players = None  # reachable, but the roster check didn't answer
+        return {"server": "online", "players": players, "updated": updated}
+
+    async def _serve_public(self, request: web.Request) -> web.Response:
+        headers = {
+            "Access-Control-Allow-Origin": os.getenv("JENGCHAT_PUBLIC_STATUS_ORIGIN", PUBLIC_ORIGIN),
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if self.public_status is None:
+            return web.json_response({"error": "starting"}, status=503, headers=headers)
+        return web.json_response(self.public_status, headers=headers)
+
+    async def _start_public_server(self, port: int):
+        app = web.Application()
+        app.router.add_get(PUBLIC_PATH, self._serve_public)
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        try:
+            await web.TCPSite(runner, "127.0.0.1", port).start()
+        except OSError:
+            await runner.cleanup()
+            raise
+        self.public_runner = runner
+        log.info("Public JengChat status on http://127.0.0.1:%s%s", port, PUBLIC_PATH)
+
+    @tasks.loop(seconds=PUBLIC_REFRESH_SECONDS)
+    async def refresh_public(self):
+        url, host, port = self._target()
+        if not url and not (host and port):
+            return
+        try:
+            data, _ = await self._collect(url, host, port)
+        except Exception:
+            log.exception("Public JengChat status check failed")
+            data = None
+        self.public_status = self._public_payload(data)
 
     def _save_live(self):
         temporary = LIVE_FILE.with_suffix(".tmp")
@@ -133,6 +205,10 @@ class ServerStatus(commands.Cog):
                 description="The server status isn't set up yet. The owner needs to set `JENGCHAT_STATUS_URL` (or `JENGCHAT_HOST` and `JENGCHAT_PORT`) in the bot's `.env`.",
                 color=discord.Color.light_grey())
 
+        data, ping = await self._collect(url, host, port)
+        return self._embed_for(data, ping)
+
+    async def _collect(self, url, host, port):
         data, ping = None, None
         if url:
             try:
@@ -152,7 +228,10 @@ class ServerStatus(commands.Cog):
                 data, ping = await self._query_tcp(host, int(port))
             except (OSError, TimeoutError, ValueError, OverflowError):
                 log.debug("JengChat TCP check failed", exc_info=True)
+        return data, ping
 
+    @staticmethod
+    def _embed_for(data, ping) -> discord.Embed:
         if data is None:
             return discord.Embed(
                 title="🟠 JengChat is unreachable",

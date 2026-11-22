@@ -25,6 +25,28 @@ the status and move it into the current channel. A bot admin can run
 `/jengchat delete` to remove the message and stop automatic checks for that server.
 `/server status` still gives an on-demand snapshot.
 
+### Public status for the download page
+
+Set `JENGCHAT_PUBLIC_STATUS_PORT` (for example `8790`) in `.env` and the bot also serves the roster at
+`http://127.0.0.1:<port>/jengchat-status.json`, refreshed every minute from the same checks as the embed:
+
+```json
+{"server": "online", "players": ["Alice", "Bob"], "updated": "2026-11-22T22:30:00+00:00"}
+```
+
+`server` is `online` or `offline` (offline also covers "unreachable"), and `players` is `null` when only the
+connection check answered. It listens on 127.0.0.1 only, answers only that path, and allows cross-origin
+reads from `https://mattarm555.github.io` (`JENGCHAT_PUBLIC_STATUS_ORIGIN` changes it). To make it public, expose
+just that port with Tailscale Funnel:
+
+```powershell
+tailscale funnel --bg --https=8443 http://127.0.0.1:8790
+```
+
+The download page then reads `https://<machine>.<tailnet>.ts.net:8443/jengchat-status.json`. Anyone with that
+URL sees who's online. `tailscale funnel --https=8443 off` takes it down. Test it without Discord or the game
+server with `venv\Scripts\python.exe tests\test_public_status.py`.
+
 Target: **Oracle Cloud Always Free** Ampere A1 VM (Ubuntu 24.04, ARM). Cost: $0.
 Fallback: any Ubuntu VPS (Hetzner CX22 ≈ €4/mo) — the steps are identical.
 
